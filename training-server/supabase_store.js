@@ -2,47 +2,66 @@ const { createClient } = require("@supabase/supabase-js");
 const url = process.env.SUPABASE_URL || "";
 const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY || "";
 const sb = url && key ? createClient(url, key, { auth: { persistSession: false } }) : null;
+const DEMO_BALANCE = 1500;
 
-async function resolveDemoAccount() {
-  if (!sb) return null;
-  const { data, error } = await sb.from("training_accounts").select("*").limit(5);
+function isDemoAccount(actor) {
+  if (!actor) return true;
+  const id = String(actor.id || actor.account_key || "").toLowerCase();
+  const role = String(actor.role || "").toUpperCase();
+  return id === "demo_user" || role === "DEMO";
+}
+
+async function resolveHierarchyAccount(actor) {
+  if (!sb || isDemoAccount(actor)) return null;
+  const lookupKey = actor.id || actor.account_key || actor.username;
+  if (!lookupKey) return null;
+  const { data, error } = await sb.from("training_accounts").select("*").limit(25);
   if (error) { console.error("[sbStore:resolveAcc]", error.message); return null; }
   if (!Array.isArray(data) || !data.length) return null;
-  return data.find(r => r.account_key === "demo_user" || r.username === "trainer1" || r.id === "demo_user") || data[0];
+  return data.find(r => r.id === lookupKey || r.account_key === lookupKey || r.username === lookupKey) || null;
 }
 
 async function syncStateFromSupabase(state) {
-  if (!sb) return;
+  if (!sb || !state) return;
   try {
-    const acc = await resolveDemoAccount();
-    if (acc && Number.isFinite(Number(acc.virtual_points_balance))) {
-      const target = (state.accounts && (state.accounts.demo_user || state.accounts.u_player_1 || Object.values(state.accounts)[0])) || state;
-      if (target && target.balance !== undefined) target.balance = Number(acc.virtual_points_balance);
-      if (state.balance !== undefined) state.balance = Number(acc.virtual_points_balance);
+    const curId = state.currentUserId || "demo_user";
+    const curAcc = state.accounts && state.accounts[curId];
+    if (isDemoAccount(curAcc || { id: curId })) {
+      if (curAcc && curAcc.balance === undefined) curAcc.balance = DEMO_BALANCE;
+      if (state.balance === undefined) state.balance = DEMO_BALANCE;
+      return;
     }
-    const { data: bets, error: bErr } = await sb.from("training_bets").select("*").order("created_at", { ascending: false }).limit(20);
-    if (bErr) console.error("[sbStore:syncState:bets]", bErr.message);
-    if (Array.isArray(bets) && bets.length) {
-      state.bets = bets.reverse().map(b => ({
-        id: b.id, gameId: b.game_id, gameName: b.game_name || b.game_id, selection: b.selection,
-        stake: Number(b.stake ?? b.stake_points ?? 0), window: "AUTO", status: b.status
-      }));
+    const acc = await resolveHierarchyAccount(curAcc || { id: curId });
+    if (acc && Number.isFinite(Number(acc.virtual_points_balance))) {
+      if (curAcc) curAcc.balance = Number(acc.virtual_points_balance);
+      state.balance = Number(acc.virtual_points_balance);
+    }
+    if (acc && acc.id) {
+      const { data: bets, error: bErr } = await sb.from("training_bets").select("*").eq("account_id", acc.id).order("created_at", { ascending: false }).limit(20);
+      if (bErr) console.error("[sbStore:syncState:bets]", bErr.message);
+      if (Array.isArray(bets) && bets.length) {
+        state.bets = bets.reverse().map(b => ({
+          id: b.id, userId: curId, gameId: b.game_id, gameName: b.game_name || b.game_id,
+          selection: b.selection, stake: Number(b.stake ?? b.stake_points ?? 0),
+          amount: Number(b.stake ?? b.stake_points ?? 0), window: "AUTO", status: b.status
+        }));
+      }
     }
   } catch (err) { console.error("[sbStore:syncState]", err.message); }
 }
 
-async function persistBet(bet, newBalance) {
-  if (!sb) return;
+async function persistBet(bet, newBalance, actor) {
+  if (!sb || isDemoAccount(actor || { id: bet && bet.userId })) return;
   try {
-    const acc = await resolveDemoAccount();
+    const acc = await resolveHierarchyAccount(actor || { id: bet && bet.userId });
     if (!acc) return;
     const row = {
       account_id: acc.id,
-      game_id: bet.gameId || "teen_patti_2020",
-      game_name: bet.gameName || bet.gameId || "Game",
-      selection: bet.selection || "-",
-      stake: Number(bet.stake ?? bet.amount) || 0,
-      status: bet.status || "PLACED"
+      game_id: (bet && bet.gameId) || "teen_patti_2020",
+      game_name: (bet && (bet.gameName || bet.gameId)) || "Game",
+      selection: (bet && bet.selection) || "-",
+      stake: Number((bet && (bet.stake ?? bet.amount)) || 0),
+      status: (bet && bet.status) || "PLACED"
     };
     const { error: iErr } = await sb.from("training_bets").insert(row);
     if (iErr) console.error("[sbStore:persistBet:insert]", iErr.message);
@@ -53,10 +72,10 @@ async function persistBet(bet, newBalance) {
   } catch (err) { console.error("[sbStore:persistBet]", err.message); }
 }
 
-async function persistSettle(settlements, newBalance) {
-  if (!sb) return;
+async function persistSettle(settlements, newBalance, actor) {
+  if (!sb || isDemoAccount(actor)) return;
   try {
-    const acc = await resolveDemoAccount();
+    const acc = await resolveHierarchyAccount(actor);
     if (Array.isArray(settlements)) {
       for (const s of settlements) {
         if (s && s.id && (s.status === "WON" || s.status === "LOST")) {
@@ -72,4 +91,4 @@ async function persistSettle(settlements, newBalance) {
   } catch (err) { console.error("[sbStore:persistSettle]", err.message); }
 }
 
-module.exports = { enabled: Boolean(sb), syncStateFromSupabase, persistBet, persistSettle };
+module.exports = { enabled: Boolean(sb), DEMO_BALANCE, isDemoAccount, syncStateFromSupabase, persistBet, persistSettle };
