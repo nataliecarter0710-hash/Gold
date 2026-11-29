@@ -11,6 +11,12 @@ function isDemoAccount(actor) {
   return id === "demo_user" || role === "DEMO";
 }
 
+function readBalance(row) {
+  if (!row) return NaN;
+  const raw = row.points_balance !== undefined ? row.points_balance : row.virtual_points_balance;
+  return Number(raw);
+}
+
 async function resolveHierarchyAccount(actor) {
   if (!sb || isDemoAccount(actor)) return null;
   const lookupKey = actor.id || actor.account_key || actor.username;
@@ -27,14 +33,15 @@ async function syncStateFromSupabase(state) {
     const curId = state.currentUserId || "demo_user";
     const curAcc = state.accounts && state.accounts[curId];
     if (isDemoAccount(curAcc || { id: curId })) {
-      if (curAcc && curAcc.balance === undefined) curAcc.balance = DEMO_BALANCE;
-      if (state.balance === undefined) state.balance = DEMO_BALANCE;
+      if (curAcc) curAcc.balance = DEMO_BALANCE;
+      state.balance = DEMO_BALANCE;
       return;
     }
     const acc = await resolveHierarchyAccount(curAcc || { id: curId });
-    if (acc && Number.isFinite(Number(acc.virtual_points_balance))) {
-      if (curAcc) curAcc.balance = Number(acc.virtual_points_balance);
-      state.balance = Number(acc.virtual_points_balance);
+    const bal = readBalance(acc);
+    if (acc && Number.isFinite(bal)) {
+      if (curAcc) curAcc.balance = bal;
+      state.balance = bal;
     }
     if (acc && acc.id) {
       const { data: bets, error: bErr } = await sb.from("training_bets").select("*").eq("account_id", acc.id).order("created_at", { ascending: false }).limit(20);
@@ -66,7 +73,7 @@ async function persistBet(bet, newBalance, actor) {
     const { error: iErr } = await sb.from("training_bets").insert(row);
     if (iErr) console.error("[sbStore:persistBet:insert]", iErr.message);
     if (Number.isFinite(Number(newBalance))) {
-      const { error: uErr } = await sb.from("training_accounts").update({ virtual_points_balance: Number(newBalance) }).eq("id", acc.id);
+      const { error: uErr } = await sb.from("training_accounts").update({ points_balance: Number(newBalance) }).eq("id", acc.id);
       if (uErr) console.error("[sbStore:persistBet:acc]", uErr.message);
     }
   } catch (err) { console.error("[sbStore:persistBet]", err.message); }
@@ -85,7 +92,7 @@ async function persistSettle(settlements, newBalance, actor) {
       }
     }
     if (acc && Number.isFinite(Number(newBalance))) {
-      const { error: aErr } = await sb.from("training_accounts").update({ virtual_points_balance: Number(newBalance) }).eq("id", acc.id);
+      const { error: aErr } = await sb.from("training_accounts").update({ points_balance: Number(newBalance) }).eq("id", acc.id);
       if (aErr) console.error("[sbStore:persistSettle:acc]", aErr.message);
     }
   } catch (err) { console.error("[sbStore:persistSettle]", err.message); }
