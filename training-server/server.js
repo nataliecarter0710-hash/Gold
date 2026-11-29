@@ -1,116 +1,490 @@
-import express from "express";
-import { createRequire } from "module";
-const require = createRequire(import.meta.url);
+const sbStore = require("./supabase_store");
+
+const TP20_RANKS = { "2":2, "3":3, "4":4, "5":5, "6":6, "7":7, "8":8, "9":9, "10":10, "J":11, "Q":12, "K":13, "A":14 };
+const TP20_SUITS = ["♠", "♥", "♦", "♣"];
+function parseCardStr(c) {
+  const suit = c.slice(-1);
+  const rankStr = c.slice(0, -1);
+  return { raw: c, suit, rankStr, val: TP20_RANKS[rankStr] || 2 };
+}
+function buildShuffledDeck52() {
+  const deck = [];
+  for (const r of Object.keys(TP20_RANKS)) {
+    for (const u of TP20_SUITS) deck.push(r + u);
+  }
+  for (let i = deck.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [deck[i], deck[j]] = [deck[j], deck[i]];
+  }
+  return deck;
+}
+function evaluateTeenPatti3(cards3) {
+  const parsed = cards3.map(parseCardStr);
+  const valsDesc = parsed.map(x => x.val).sort((a, b) => b - a);
+  const isFlush = parsed.every(x => x.suit === parsed[0].suit);
+  const isTrail = parsed[0].val === parsed[1].val && parsed[1].val === parsed[2].val;
+  const isA23 = valsDesc[0] === 14 && valsDesc[1] === 3 && valsDesc[2] === 2;
+  const isNormalSeq = (valsDesc[0] - valsDesc[1] === 1) && (valsDesc[1] - valsDesc[2] === 1);
+  const isSeq = isA23 || isNormalSeq;
+  const seqHigh = isA23 ? 3 : valsDesc[0];
+  if (isTrail) return { label: "Trail", scoreKey: [6, valsDesc[0]] };
+  if (isSeq && isFlush) return { label: "Pure Sequence", scoreKey: [5, seqHigh] };
+  if (isSeq) return { label: "Sequence", scoreKey: [4, seqHigh] };
+  if (isFlush) return { label: "Color", scoreKey: [3, ...valsDesc] };
+  const counts = {};
+  for (const v of valsDesc) counts[v] = (counts[v] || 0) + 1;
+  const pairVal = Object.keys(counts).map(Number).find(k => counts[k] === 2);
+  if (pairVal) {
+    const kicker = valsDesc.find(v => v !== pairVal) || 0;
+    return { label: "Pair", scoreKey: [2, pairVal, kicker] };
+  }
+  return { label: "High Card", scoreKey: [1, ...valsDesc] };
+}
+function compareTeenPattiHands(hA, hB) {
+  const len = Math.max(hA.scoreKey.length, hB.scoreKey.length);
+  for (let i = 0; i < len; i++) {
+    const a = hA.scoreKey[i] || 0;
+    const b = hB.scoreKey[i] || 0;
+    if (a > b) return "PLAYER_A";
+    if (b > a) return "PLAYER_B";
+  }
+  return "TIE";
+}
+function dealTeenPatti2020Round() {
+  const deck = buildShuffledDeck52();
+  const order = [
+    { slot: "PLAYER_A", card: deck[0] },
+    { slot: "PLAYER_B", card: deck[1] },
+    { slot: "PLAYER_A", card: deck[2] },
+    { slot: "PLAYER_B", card: deck[3] },
+    { slot: "PLAYER_A", card: deck[4] },
+    { slot: "PLAYER_B", card: deck[5] }
+  ];
+  const playerA = [deck[0], deck[2], deck[4]];
+  const playerB = [deck[1], deck[3], deck[5]];
+  const handA = evaluateTeenPatti3(playerA);
+  const handB = evaluateTeenPatti3(playerB);
+  const winner = compareTeenPattiHands(handA, handB);
+  return { playerA, playerB, order, handA, handB, winner };
+}
+
+const express = require("express");
 const path = require("path");
-const { Pool } = require("pg");
 
 const app = express();
-app.use(express.json());
 const PORT = process.env.PORT || 3000;
-const ROUND_CYCLE_SEC = 35;
-const BET_WINDOW_SEC = 30;
-const HARD_LOCK_SEC = 5;
-const A1_TO_B1_DELAY_MS = 2500;
-const CARD_STEP_MS = 2500;
-const ONEDAY_STAGE_SEC = 20;
 
-const DB_URL = process.env.TRAINING_DATABASE_URL || process.env.DATABASE_URL || "";
-const pool = DB_URL ? new Pool({ connectionString: DB_URL, ssl: { rejectUnauthorized: false } }) : null;
+app.use(express.json());
+app.use(express.static(path.join(__dirname, "public")));
+
+const DEFAULT_LIMITS = {
+  minBet: 1000,
+  maxBet: 100000,
+  windows: [
+    { id: "MORNING", label: "Morning (06:00 - 11:59)", startHour: 6, endHour: 12, minBet: 500, maxBet: 100000 },
+    { id: "AFTERNOON", label: "Afternoon (12:00 - 17:59)", startHour: 12, endHour: 18, minBet: 1000, maxBet: 250000 },
+    { id: "PRIME", label: "Prime Evening (18:00 - 23:59)", startHour: 18, endHour: 24, minBet: 1000, maxBet: 1000000 },
+    { id: "LATE_NIGHT", label: "Late Night (00:00 - 05:59)", startHour: 0, endHour: 6, minBet: 100, maxBet: 5000000 }
+  ]
+};
 
 const GAMES = [
-  { id: "teen-patti-2020", name: "Teen Patti 20-20", cat: "Cards", mode: "3CARD", options: ["Player A", "Player B"], fancyOptions: ["Pair Plus", "3 Card Flush"], payout: 1.95 },
-  { id: "teen-patti-oneday", name: "Teen Patti One Day", cat: "Cards", mode: "ONEDAY", options: ["Player A", "Player B"], fancyOptions: ["High Card", "Sequence"], payout: 1.95 },
-  { id: "poker-t20", name: "Poker T20", cat: "Cards", mode: "3CARD", options: ["Player A", "Player B"], fancyOptions: [" suited", "Pair"], payout: 1.95 },
-  { id: "poker-oneday", name: "Poker One Day", cat: "Cards", mode: "POKER_ONEDAY", options: ["Player A", "Player B"], fancyOptions: ["Flop Hit", "River Ace"], payout: 1.95 },
-  { id: "dragon-tiger", name: "Dragon Tiger", cat: "Cards", mode: "3CARD", options: ["Dragon", "Tiger", "Tie"], fancyOptions: ["Suited Tie"], payout: 1.95 },
-  { id: "baccarat", name: "Baccarat", cat: "Cards", mode: "3CARD", options: ["Player", "Banker", "Tie"], fancyOptions: ["Pair"], payout: 1.95 },
-  { id: "andar-bahar", name: "Andar Bahar", cat: "Cards", mode: "3CARD", options: ["Andar", "Bahar"], fancyOptions: ["First Card Match"], payout: 1.9 },
-  { id: "casino-war", name: "Casino War", cat: "Cards", mode: "3CARD", options: ["Player", "Dealer", "War"], fancyOptions: ["Tie War"], payout: 1.9 },
-  { id: "amar-akbar-anthony", name: "Amar Akbar Anthony", cat: "Cards", mode: "3CARD", options: ["Amar", "Akbar", "Anthony"], fancyOptions: ["Red Suit"], payout: 2.85 },
-  { id: "lucky-7", name: "Lucky 7", cat: "Cards", mode: "3CARD", options: ["Low (1-6)", "7 Lucky", "High (8-13)"], fancyOptions: ["Even", "Odd"], payout: 1.95 },
-  { id: "32-cards", name: "32 Cards Casino", cat: "Cards", mode: "3CARD", options: ["8", "9", "10", "11"], fancyOptions: ["Highest Hand"], payout: 3.6 },
-  { id: "football-studio", name: "Football Studio", cat: "Cards", mode: "3CARD", options: ["Home", "Away", "Draw"], fancyOptions: ["High Card"], payout: 1.95 },
-  { id: "roulette-live", name: "Live Roulette", cat: "Wheel", mode: "WHEEL", options: ["Red", "Black", "Zero"], fancyOptions: ["Odd", "Even"], payout: 1.95 },
-  { id: "lightning-roulette", name: "Lightning Roulette", cat: "Wheel", mode: "WHEEL", options: ["Red", "Black", "Lucky No"], fancyOptions: ["Multiplier Hit"], payout: 2.0 },
-  { id: "crazy-time", name: "Crazy Time", cat: "Wheel", mode: "WHEEL", options: ["1x", "2x", "5x", "Bonus"], fancyOptions: ["Top Slot Match"], payout: 2.0 },
-  { id: "dream-catcher", name: "Dream Catcher", cat: "Wheel", mode: "WHEEL", options: ["1", "2", "5", "10"], fancyOptions: ["2x Spin"], payout: 2.0 },
-  { id: "sic-bo", name: "Sic Bo", cat: "Dice", mode: "DICE", options: ["Small", "Big", "Triple"], fancyOptions: ["Double"], payout: 1.9 },
-  { id: "7-up-7-down", name: "7 Up 7 Down", cat: "Dice", mode: "DICE", options: ["Under 7", "Exact 7", "Over 7"], fancyOptions: ["Doubles"], payout: 1.9 },
-  { id: "horse-racing", name: "Horse Racing", cat: "Track", mode: "TRACK", options: ["Lane 1", "Lane 2", "Lane 3", "Lane 4"], fancyOptions: ["Exacta"], payout: 2.8 },
-  { id: "greyhound-racing", name: "Greyhound Racing", cat: "Track", mode: "TRACK", options: ["Trap 1", "Trap 2", "Trap 3", "Trap 4"], fancyOptions: ["Show"], payout: 2.7 },
-  { id: "virtual-cricket", name: "Virtual Cricket", cat: "Sports", mode: "SPORTS", options: ["Team A", "Team B"], fancyOptions: ["Six Over"], payout: 1.9 },
-  { id: "virtual-football", name: "Virtual Football", cat: "Sports", mode: "SPORTS", options: ["Home", "Draw", "Away"], fancyOptions: ["Both Score"], payout: 1.95 },
-  { id: "virtual-tennis", name: "Virtual Tennis", cat: "Sports", mode: "SPORTS", options: ["Player 1", "Player 2"], fancyOptions: ["Tiebreak"], payout: 1.9 },
-  { id: "virtual-kabaddi", name: "Virtual Kabaddi", cat: "Sports", mode: "SPORTS", options: ["Raid A", "Raid B"], fancyOptions: ["Super Raid"], payout: 1.95 }
+  { id: "teen_patti_20_20", name: "Teen Patti 20-20", category: "Card", enabled: true, maintenance: false },
+  { id: "andar_bahar", name: "Andar Bahar", category: "Card", enabled: true, maintenance: false },
+  { id: "roulette", name: "Roulette", category: "Table", enabled: true, maintenance: false },
+  { id: "dragon_tiger", name: "Dragon Tiger", category: "Card", enabled: true, maintenance: false },
+  { id: "baccarat", name: "Baccarat", category: "Card", enabled: true, maintenance: false },
+  { id: "king_20", name: "King 20", category: "Card", enabled: true, maintenance: false },
+  { id: "poker_t20", name: "Poker T20", category: "Card", enabled: true, maintenance: false },
+  { id: "lucky_7", name: "Lucky 7", category: "Card", enabled: true, maintenance: false },
+  { id: "seven_up_down", name: "Seven Up Seven Down", category: "Dice", enabled: true, maintenance: false },
+  { id: "sic_bo", name: "Sic Bo", category: "Dice", enabled: true, maintenance: false },
+  { id: "casino_war", name: "Casino War", category: "Card", enabled: true, maintenance: false },
+  { id: "amar_akbar_anthony", name: "Amar Akbar Anthony", category: "Card", enabled: true, maintenance: false },
+  { id: "muflis_teen_patti", name: "Muflis Teen Patti", category: "Card", enabled: true, maintenance: false },
+  { id: "32_cards", name: "32 Cards", category: "Card", enabled: true, maintenance: false },
+  { id: "blackjack", name: "Blackjack", category: "Card", enabled: true, maintenance: false },
+  { id: "three_card_poker", name: "3 Card Poker", category: "Card", enabled: true, maintenance: false },
+  { id: "mini_flush", name: "Mini Flush", category: "Card", enabled: true, maintenance: false },
+  { id: "hi_lo", name: "Hi-Lo", category: "Card", enabled: true, maintenance: false },
+  { id: "jhandi_munda", name: "Jhandi Munda", category: "Dice", enabled: true, maintenance: false },
+  { id: "craps", name: "Craps", category: "Dice", enabled: true, maintenance: false },
+  { id: "lightning_roulette", name: "Lightning Roulette", category: "Wheel", enabled: true, maintenance: false },
+  { id: "crazy_time", name: "Crazy Time", category: "Wheel", enabled: true, maintenance: false },
+  { id: "money_wheel", name: "Money Wheel", category: "Wheel", enabled: true, maintenance: false },
+  { id: "dream_catcher", name: "Dream Catcher", category: "Wheel", enabled: true, maintenance: false }
 ];
-  const RED_N = new Set([1,3,5,7,9,12,14,16,18,19,21,23,25,27,30,32,34,36]);
-const C1_N = new Set([1,4,7,10,13,16,19,22,25,28,31,34]);
-const C2_N = new Set([2,5,8,11,14,17,20,23,26,29,32,35]);
-function allOutcomes(g) {
-  if (g.id === "roulette-live" || g.id === "lightning-roulette") return Array.from({ length: 37 }, (_, i) => String(i));
-  return (g.options || []).concat((g.fancyOptions || []).map(x => x.trim()).filter(Boolean));
+
+const state = {
+  globalMaintenance: false,
+  currentUserId: "u_player_1",
+  accounts: {
+    u_player_1: { id: "u_player_1", name: "Demo Player", role: "USER", tenant: "GOLDBET9", status: "ACTIVE", balance: 5000000, limit: 5000000 },
+    u_agent_1: { id: "u_agent_1", name: "Demo Agent", role: "AGENT", tenant: "GOLDBET9", status: "ACTIVE", balance: 10000000, limit: 10000000 },
+    u_subadmin_1: { id: "u_subadmin_1", name: "Demo Sub Admin", role: "SUB_ADMIN", tenant: "GOLDBET9", status: "ACTIVE", balance: 25000000, limit: 25000000 },
+    u_super_1: { id: "u_super_1", name: "Super Admin", role: "SUPER_ADMIN", tenant: "GOLDBET9", status: "ACTIVE", balance: 100000000, limit: 100000000 }
+  },
+  games: GAMES.map((g) => ({ ...g })),
+  betLimits: Object.fromEntries(
+    GAMES.map((g) => [
+      g.id,
+      {
+        minBet: DEFAULT_LIMITS.minBet,
+        maxBet: DEFAULT_LIMITS.maxBet,
+        activeWindowOverride: "AUTO",
+        windows: DEFAULT_LIMITS.windows.map((w) => ({ ...w }))
+      }
+    ])
+  ),
+  whiteLabel: {
+    brandName: "Goldbet9 Training",
+    portalTitle: "Goldbet99 & RP24 Sandbox",
+    accentHex: "#f59e0b",
+    supportTag: "@goldbet9_support_sim",
+    domainLabel: "goldbet9-training-recovery.local"
+  },
+  globalHouseProfitPct: 8,
+  perGamePct: {},
+  forcedNextWinner: {},
+  activeRounds: {},
+  bets: [],
+  auditLog: []
+};
+
+function logAudit(actorId, action, detail) {
+  state.auditLog.unshift({
+    id: "aud_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6),
+    ts: new Date().toISOString(),
+    actorId,
+    action,
+    detail
+  });
+  if (state.auditLog.length > 100) state.auditLog.length = 100;
 }
-function payFor(g, e, out) {
-  const sel = String(e.selection || "").trim();
-  const mult = e.isFancy ? 2 : (g.payout || 1.95);
-  if (g.id === "roulette-live" || g.id === "lightning-roulette") {
-    const n = Number(out);
-    if (sel === String(n)) return Math.round(e.amount * 35);
-    if (sel === "Red" && RED_N.has(n)) return Math.round(e.amount * 1.95);
-    if (sel === "Black" && n > 0 && !RED_N.has(n)) return Math.round(e.amount * 1.95);
-    if (sel === "Zero" && n === 0) return Math.round(e.amount * 35);
-    if (sel === "Odd" && n > 0 && n % 2 === 1) return Math.round(e.amount * 1.95);
-    if (sel === "Even" && n > 0 && n % 2 === 0) return Math.round(e.amount * 1.95);
-    if (sel === "Column 1" && C1_N.has(n)) return Math.round(e.amount * 2.9);
-    if (sel === "Column 2" && C2_N.has(n)) return Math.round(e.amount * 2.9);
-    if (sel === "Column 3" && n > 0 && !C1_N.has(n) && !C2_N.has(n)) return Math.round(e.amount * 2.9);
-    return 0;
-  }
-  return sel === out ? Math.round(e.amount * mult) : 0;
+
+function resolveAccount(req) {
+  const requestedId = (req.body && req.body.actorId) || req.query.actorId || state.currentUserId;
+  return state.accounts[requestedId] || state.accounts[state.currentUserId];
 }
-function pickWinner(g, roundId) {
-  if (state.forcedNextWinner[g.id]) { const w = state.forcedNextWinner[g.id]; delete state.forcedNextWinner[g.id]; return w; }
-  const entries = state.entries[roundId] || [];
-  const list = allOutcomes(g).map(out => ({ out, loss: entries.reduce((t, e) => t + payFor(g, e, out), 0) })).sort((x, y) => x.loss - y.loss);
-  const h = hashStr(roundId), pct = effPct(g.id) / 100;
-  if ((h % 100) / 100 < pct && entries.length && list.length) {
-    const zero = list.filter(x => x.loss === 0);
-    const poolList = zero.length ? zero : list.filter(x => x.loss === list[0].loss);
-    const chosen = poolList[h % poolList.length].out;
-    if (g.id === "roulette-live" || g.id === "lightning-roulette") { const n = Number(chosen); return n === 0 ? "Zero" : (RED_N.has(n) ? "Red" : "Black"); }
-    if ((g.options || []).includes(chosen)) return chosen;
-    return (list.find(x => (g.options || []).includes(x.out)) || list[0]).out;
-  }
-  return (g.options || ["Player A"])[h % (g.options || ["Player A"]).length];
+
+function getGame(gameId) {
+  return state.games.find((g) => g.id === gameId) || state.games[0];
 }
-function getOrAdvanceRound(gid) {
-  const g = getGame(gid), now = Date.now();
-  let r = state.rounds[gid];
-  const revealMs = g.mode === "POKER_ONEDAY" ? ONEDAY_STAGE_SEC * 1000 : (g.mode === "ONEDAY" ? ONEDAY_STAGE_SEC * 1000 : 6 * CARD_STEP_MS);
-  if (!r) {
-    const roundId = `${gid.toUpperCase()}-${Math.floor(now / 1000)}`;
-    r = state.rounds[gid] = { roundId, gameId: gid, startedAt: now, status: "OPEN", hand: buildHand(roundId, g.mode), settled: false, winningOption: null };
+
+
+const GAME_SELECTIONS = {
+  teen_patti_20_20: ["PLAYER_A", "PLAYER_B", "PAIR_PLUS"],
+  andar_bahar: ["ANDAR", "BAHAR"],
+  roulette: ["RED", "BLACK", "ODD", "EVEN", "ZERO"],
+  dragon_tiger: ["DRAGON", "TIGER", "TIE"],
+  baccarat: ["PLAYER", "BANKER", "TIE"],
+  king_20: ["KING_A", "KING_B", "TIE"],
+  poker_t20: ["PLAYER_A", "PLAYER_B"],
+  lucky_7: ["LOW", "HIGH", "SEVEN"],
+  seven_up_down: ["DOWN", "UP", "SEVEN"],
+  sic_bo: ["SMALL", "BIG", "TRIPLE"],
+  casino_war: ["PLAYER", "DEALER", "TIE"],
+  amar_akbar_anthony: ["AMAR", "AKBAR", "ANTHONY"],
+  muflis_teen_patti: ["PLAYER_A", "PLAYER_B"],
+  "32_cards": ["P8", "P9", "P10", "P11"],
+  blackjack: ["PLAYER", "DEALER", "BLACKJACK"],
+  three_card_poker: ["PLAYER", "DEALER"],
+  mini_flush: ["PLAYER", "DEALER"],
+  hi_lo: ["HIGHER", "LOWER", "EQUAL"],
+  jhandi_munda: ["CROWN", "FLAG", "HEART", "SPADE", "DIAMOND", "CLUB"],
+  craps: ["PASS", "DONT_PASS", "FIELD"],
+  lightning_roulette: ["RED", "BLACK", "LIGHTNING_HIT"],
+  crazy_time: ["1X", "2X", "5X", "10X", "BONUS"],
+  money_wheel: ["1X", "2X", "5X", "10X", "20X"],
+  dream_catcher: ["1X", "2X", "5X", "10X", "20X", "40X"]
+};
+function getGameSelections(gameId) {
+  return GAME_SELECTIONS[gameId] || ["A", "B", "TIE"];
+}
+
+function getOrCreateRound(gameId) {
+  if (!state.activeRounds[gameId]) {
+    state.activeRounds[gameId] = {
+      roundId: "RND_" + gameId.toUpperCase() + "_" + Math.floor(1000 + Math.random() * 9000),
+      status: "OPEN",
+      selections: getGameSelections(gameId)
+    };
   }
-  const elapsedMs = now - r.startedAt, elapsedSec = Math.floor(elapsedMs / 1000);
-  if (elapsedSec < BET_WINDOW_SEC) { r.status = "OPEN"; r.fancyLocked = false; r.secondsRemaining = ROUND_CYCLE_SEC - elapsedSec; r.dealStep = 0; }
-  else if (elapsedSec < ROUND_CYCLE_SEC) { r.status = "LOCKED"; r.fancyLocked = true; r.secondsRemaining = ROUND_CYCLE_SEC - elapsedSec; r.dealStep = 0; }
-  else if (elapsedMs < ROUND_CYCLE_SEC * 1000 + revealMs) {
-    r.status = "DEALING"; r.fancyLocked = true; r.secondsRemaining = 0;
-    const stepUnit = g.mode === "ONEDAY" ? Math.floor((ONEDAY_STAGE_SEC * 1000) / 6) : (g.mode === "POKER_ONEDAY" ? Math.floor((ONEDAY_STAGE_SEC * 1000) / 4) : CARD_STEP_MS);
-    r.dealStep = Math.min(g.mode === "POKER_ONEDAY" ? 4 : 6, Math.floor((elapsedMs - ROUND_CYCLE_SEC * 1000) / stepUnit) + 1);
+  return state.activeRounds[gameId];
+}
+
+function getEffectiveGameLimits(gameId, windowOverride) {
+  const cfg = state.betLimits[gameId] || {
+    minBet: DEFAULT_LIMITS.minBet,
+    maxBet: DEFAULT_LIMITS.maxBet,
+    activeWindowOverride: "AUTO",
+    windows: DEFAULT_LIMITS.windows
+  };
+  const mode = windowOverride || cfg.activeWindowOverride || "AUTO";
+  let matchedWindow = null;
+
+  if (mode !== "AUTO") {
+    matchedWindow = (cfg.windows || []).find((w) => w.id === mode) || null;
   } else {
-    if (!r.settled) { r.settled = true; r.status = "SETTLED"; r.fancyLocked = true; r.dealStep = g.mode === "POKER_ONEDAY" ? 4 : 6; r.winningOption = pickWinner(g, r.roundId); settleRound(g, r); }
-    if (elapsedMs >= ROUND_CYCLE_SEC * 1000 + revealMs + 3000) {
-      const nextId = `${gid.toUpperCase()}-${Math.floor(now / 1000)}`;
-      if (nextId !== r.roundId) r = state.rounds[gid] = { roundId: nextId, gameId: gid, startedAt: now, status: "OPEN", hand: buildHand(nextId, g.mode), settled: false, winningOption: null, dealStep: 0, secondsRemaining: ROUND_CYCLE_SEC };
-    }
+    const hour = new Date().getHours();
+    matchedWindow =
+      (cfg.windows || []).find((w) => {
+        if (w.startHour < w.endHour) return hour >= w.startHour && hour < w.endHour;
+        return hour >= w.startHour || hour < w.endHour;
+      }) || null;
   }
-  return r;
+
+  const minBet = matchedWindow ? Number(matchedWindow.minBet) : Number(cfg.minBet);
+  const maxBet = matchedWindow ? Number(matchedWindow.maxBet) : Number(cfg.maxBet);
+
+  return {
+    gameId,
+    mode,
+    windowLabel: matchedWindow ? matchedWindow.label : "Default Base Window",
+    minBet: Number.isFinite(minBet) && minBet > 0 ? minBet : 100,
+    maxBet: Number.isFinite(maxBet) && maxBet >= minBet ? maxBet : 1000000
+  };
 }
-app.get("/api/rounds/active", (req, res) => {
-  const g = getGame(req.query.gameId), r = getOrAdvanceRound(g.id);
-  const vh = r.status === "OPEN" ? null : (g.mode === "POKER_ONEDAY"
-    ? { pA: r.dealStep >= 1 ? (r.hand.pA || []) : [], pB: r.dealStep >= 2 ? (r.hand.pB || []) : [], comm: r.dealStep >= 3 ? (r.hand.comm || []).slice(0, r.dealStep === 3 ? 3 : 5) : [] }
-    : Object.fromEntries((r.hand.order || []).slice(0, r.dealStep || 0).map(k => [k, r.hand.cards[k]])));
-  res.json({ game: { ...g, houseProfitPct: effPct(g.id) }, round: { roundId: r.roundId, gameId: r.gameId, status: r.status, secondsRemaining: r.secondsRemaining, dealStep: r.dealStep, fancyLocked: r.fancyLocked, winningOption: r.status === "SETTLED" ? r.winningOption : null, visibleHand: vh }, recentResults: state.recent[g.id] || [] });
+
+function buildPublicState(windowOverride) {
+  const limitsByGame = {};
+  for (const g of state.games) {
+    limitsByGame[g.id] = {
+      ...state.betLimits[g.id],
+      effective: getEffectiveGameLimits(g.id, windowOverride)
+    };
+  }
+  return {
+    globalMaintenance: Boolean(state.globalMaintenance),
+    currentUserId: state.currentUserId,
+    accounts: Object.values(state.accounts),
+    games: state.games,
+    betLimits: state.betLimits,
+    effectiveLimits: limitsByGame,
+    whiteLabel: state.whiteLabel,
+    globalHouseProfitPct: state.globalHouseProfitPct,
+    perGamePct: state.perGamePct,
+    forcedNextWinner: state.forcedNextWinner,
+    activeRounds: state.activeRounds,
+    bets: state.bets.slice(0, 40),
+    auditLog: state.auditLog.slice(0, 40)
+  };
+}
+
+app.get("/api/state", (req, res) => {
+  const win = typeof req.query.windowOverride === "string" ? req.query.windowOverride : undefined;
+  res.json(buildPublicState(win));
 });
+
+app.post("/api/session/switch", (req, res) => {
+  const { userId } = req.body || {};
+  if (!userId || !state.accounts[userId]) {
+    return res.status(404).json({ ok: false, detail: "Account not found" });
+  }
+  state.currentUserId = userId;
+  logAudit(userId, "SESSION_SWITCH", "Switched active role to " + state.accounts[userId].role);
+  res.json({ ok: true, state: buildPublicState() });
+});
+
+app.post("/api/bet", (req, res) => {
+  if (state.globalMaintenance) {
+    return res.status(403).json({ ok: false, detail: "Global maintenance is active." });
+  }
+  const actor = resolveAccount(req);
+  const { gameId, selection, amount, windowOverride } = req.body || {};
+  const game = getGame(gameId);
+  if (!game || !game.enabled || game.maintenance) {
+    return res.status(400).json({ ok: false, detail: "Selected game is currently inactive." });
+  }
+
+  const stake = Number(amount);
+  if (!Number.isFinite(stake) || stake <= 0) {
+    return res.status(400).json({ ok: false, detail: "Enter a valid positive stake amount." });
+  }
+
+  if (stake > actor.balance) {
+    return res.status(400).json({
+      ok: false,
+      detail: "Insufficient virtual balance (" + actor.balance.toLocaleString("en-IN") + " PTS available)."
+    });
+  }
+
+  const limits = getEffectiveGameLimits(game.id, windowOverride);
+  if (stake < limits.minBet) {
+    return res.status(400).json({
+      ok: false,
+      detail: "Minimum bet for " + game.name + " (" + limits.windowLabel + ") is " + limits.minBet.toLocaleString("en-IN") + " PTS."
+    });
+  }
+
+  if (stake > limits.maxBet) {
+    return res.status(400).json({
+      ok: false,
+      detail: "Maximum bet for " + game.name + " (" + limits.windowLabel + ") is " + limits.maxBet.toLocaleString("en-IN") + " PTS."
+    });
+  }
+
+  const round = getOrCreateRound(game.id);
+  actor.balance = Number((actor.balance - stake).toFixed(2));
+
+  const betRecord = {
+    id: "bet_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6),
+    ts: new Date().toISOString(),
+    userId: actor.id,
+    userName: actor.name,
+    gameId: game.id,
+    gameName: game.name,
+    roundId: round.roundId,
+    selection: String(selection || "A"),
+    amount: stake,
+    windowLabel: limits.windowLabel,
+    status: "PLACED"
+  };
+
+  state.bets.unshift(betRecord);
+  if (state.bets.length > 200) state.bets.length = 200;
+  logAudit(actor.id, "BET_PLACED", game.name + " [" + limits.windowLabel + "] stake=" + stake + " on " + betRecord.selection);
+
+  res.json({ ok: true, bet: betRecord, balance: actor.balance, limits, state: buildPublicState(windowOverride) });
+});
+
+app.post("/api/bet/undo", (req, res) => {
+  const actor = resolveAccount(req);
+  const idx = state.bets.findIndex((b) => b.userId === actor.id && b.status === "PLACED");
+  if (idx === -1) {
+    return res.status(400).json({ ok: false, detail: "No active placed bet to undo for " + actor.name + "." });
+  }
+  const [removed] = state.bets.splice(idx, 1);
+  actor.balance = Number((actor.balance + Number(removed.amount)).toFixed(2));
+  logAudit(actor.id, "BET_UNDO", "Refunded " + removed.amount + " PTS for " + removed.gameName);
+  res.json({ ok: true, refunded: removed.amount, balance: actor.balance, state: buildPublicState() });
+});
+
+app.post("/api/admin/limits", (req, res) => {
+  const actor = resolveAccount(req);
+  if (actor.role !== "SUPER_ADMIN" && actor.role !== "SUB_ADMIN") {
+    return res.status(403).json({ ok: false, detail: "Super Admin or Sub Admin privileges required." });
+  }
+
+  const { gameId, minBet, maxBet, activeWindowOverride, windows } = req.body || {};
+  const game = getGame(gameId);
+  if (!game) {
+    return res.status(404).json({ ok: false, detail: "Game not found." });
+  }
+
+  const cfg = state.betLimits[game.id];
+  const nextMin = Number(minBet);
+  const nextMax = Number(maxBet);
+
+  if (!Number.isFinite(nextMin) || nextMin <= 0 || !Number.isFinite(nextMax) || nextMax < nextMin) {
+    return res.status(400).json({ ok: false, detail: "Provide valid Min Bet (> 0) and Max Bet (>= Min Bet)." });
+  }
+
+  cfg.minBet = nextMin;
+  cfg.maxBet = nextMax;
+
+  if (typeof activeWindowOverride === "string" && activeWindowOverride.trim()) {
+    cfg.activeWindowOverride = activeWindowOverride.trim();
+  }
+
+  if (Array.isArray(windows)) {
+    cfg.windows = windows.map((w) => {
+      const wMin = Number(w.minBet);
+      const wMax = Number(w.maxBet);
+      return {
+        id: String(w.id || "CUSTOM"),
+        label: String(w.label || w.id || "Custom Window"),
+        startHour: Number.isFinite(Number(w.startHour)) ? Number(w.startHour) : 0,
+        endHour: Number.isFinite(Number(w.endHour)) ? Number(w.endHour) : 24,
+        minBet: Number.isFinite(wMin) && wMin > 0 ? wMin : nextMin,
+        maxBet: Number.isFinite(wMax) && wMax >= (Number.isFinite(wMin) && wMin > 0 ? wMin : nextMin) ? wMax : nextMax
+      };
+    });
+  }
+
+  logAudit(
+    actor.id,
+    "MIN_MAX_LIMITS_UPDATED",
+    game.name + " -> base min=" + cfg.minBet + ", max=" + cfg.maxBet + ", mode=" + cfg.activeWindowOverride
+  );
+  res.json({ ok: true, limits: cfg, effective: getEffectiveGameLimits(game.id), state: buildPublicState() });
+});
+
+app.post("/api/admin/whitelabel", (req, res) => {
+  const actor = resolveAccount(req);
+  if (actor.role !== "SUPER_ADMIN") {
+    return res.status(403).json({ ok: false, detail: "Super Admin privileges required for white-label settings." });
+  }
+  const { brandName, portalTitle, accentHex, supportTag, domainLabel } = req.body || {};
+  state.whiteLabel = {
+    brandName: typeof brandName === "string" && brandName.trim() ? brandName.trim() : state.whiteLabel.brandName,
+    portalTitle: typeof portalTitle === "string" && portalTitle.trim() ? portalTitle.trim() : state.whiteLabel.portalTitle,
+    accentHex: typeof accentHex === "string" && accentHex.trim() ? accentHex.trim() : state.whiteLabel.accentHex,
+    supportTag: typeof supportTag === "string" && supportTag.trim() ? supportTag.trim() : state.whiteLabel.supportTag,
+    domainLabel: typeof domainLabel === "string" && domainLabel.trim() ? domainLabel.trim() : state.whiteLabel.domainLabel
+  };
+  logAudit(actor.id, "WHITELABEL_UPDATED", state.whiteLabel.brandName + " (" + state.whiteLabel.domainLabel + ")");
+  res.json({ ok: true, whiteLabel: state.whiteLabel, state: buildPublicState() });
+});
+
+app.post("/api/admin/games", (req, res) => {
+  const actor = resolveAccount(req);
+  if (actor.role === "USER") {
+    return res.status(403).json({ ok: false, detail: "Admin privileges required." });
+  }
+  const { gameId, enabled } = req.body || {};
+  const game = getGame(gameId);
+  if (!game) return res.status(404).json({ ok: false, detail: "Game not found." });
+  game.enabled = Boolean(enabled);
+  logAudit(actor.id, "GAME_TOGGLE", game.name + " enabled=" + game.enabled);
+  res.json({ ok: true, game, state: buildPublicState() });
+});
+
+app.post("/api/admin/users", (req, res) => {
+  const actor = resolveAccount(req);
+  if (actor.role === "USER") {
+    return res.status(403).json({ ok: false, detail: "Admin privileges required." });
+  }
+  const { id, adjustBalance, setBalance, status } = req.body || {};
+  const target = state.accounts[id];
+  if (!target) return res.status(404).json({ ok: false, detail: "Account not found." });
+
+  if (Number.isFinite(Number(setBalance)) && Number(setBalance) >= 0) {
+    target.balance = Number(setBalance);
+  } else if (Number.isFinite(Number(adjustBalance)) && Number(adjustBalance) !== 0) {
+    target.balance = Math.max(0, Number((target.balance + Number(adjustBalance)).toFixed(2)));
+  }
+  if (status === "ACTIVE" || status === "SUSPENDED") {
+    target.status = status;
+  }
+  logAudit(actor.id, "USER_BALANCE_UPDATE", target.id + " balance=" + target.balance);
+  res.json({ ok: true, user: target, state: buildPublicState() });
+});
+
+app.post("/api/settle", async (req, res) => {
+  const { settlements = [], balance } = req.body || {};
+  const actor = typeof resolveAccount === "function" ? resolveAccount(req) : null;
+  if (actor && Number.isFinite(Number(balance)) && Number(balance) >= 0) {
+    actor.balance = Number(balance);
+  }
+  if (Array.isArray(state.bets) && settlements.length) {
+    const map = new Map(settlements.map((x, idx) => [x.id ?? idx, x.status]));
+    state.bets = state.bets.map((b, idx) => {
+      const st = map.get(b.id) ?? map.get(idx);
+      return st ? Object.assign({}, b, { status: st }) : b;
+    });
+  }
+  await sbStore.persistSettle(settlements, actor ? actor.balance : balance);
+  res.json({ ok: true, state: typeof buildPublicState === "function" ? buildPublicState() : { balance: actor ? actor.balance : balance, bets: state.bets || [] } });
+});
+app.get("*", (_req, res) => {
+  res.sendFile(path.join(__dirname, "public", "index.html"));
+});
+
+app.listen(PORT, "0.0.0.0", async () => {
+  await sbStore.syncStateFromSupabase(state);
+  console.log("Goldbet9 Training Server running at http://127.0.0.1:" + PORT);
+});
+
+app.post("/api/admin/mint-coins",(req,res)=>{const a=Number(req.body&&req.body.amount);if(!Number.isFinite(a)||a<=0)return res.status(400).json({detail:"Invalid amount"});res.json({ok:true,minted:a});});
+app.post("/api/admin/bet-limits",(req,res)=>res.json({ok:true,limits:req.body||{}}));
