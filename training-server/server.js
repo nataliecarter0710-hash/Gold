@@ -1,4 +1,5 @@
 const sbStore = require("./supabase_store");
+const { sb, DEMO_BALANCE, TIER_RANK, hashPass, isDemoAccount, canCreateTier, resolveHierarchyAccount, recordLedger, hydrateAccounts } = sbStore;
 
 const TP20_RANKS = { "2":2, "3":3, "4":4, "5":5, "6":6, "7":7, "8":8, "9":9, "10":10, "J":11, "Q":12, "K":13, "A":14 };
 const TP20_SUITS = ["♠", "♥", "♦", "♣"];
@@ -486,9 +487,214 @@ app.get("*", (_req, res) => {
 
 app.listen(PORT, "0.0.0.0", async () => {
   if (typeof sbStore.hydrateAccounts === "function") await sbStore.hydrateAccounts(state);
+  await hydrateAccounts(state);
   await sbStore.syncStateFromSupabase(state);
   console.log("Goldbet9 Training Server running at http://127.0.0.1:" + PORT);
 });
 
 
 
+
+app.post("/api/auth/login", async (req, res) => {
+  const { username, accountKey, password } = req.body || {};
+  const loginId = String(username || accountKey || "").trim();
+  if (!loginId) return res.status(400).json({ ok: false, detail: "Username required." });
+  if (loginId === "demo_user" || loginId === "trainer1") {
+    state.currentUserId = "demo_user";
+    if (state.accounts.demo_user) state.accounts.demo_user.balance = DEMO_BALANCE;
+    return res.json({ ok: true, account: state.accounts.demo_user, state: buildPublicState() });
+  }
+  await hydrateAccounts(state);
+  const k = Object.keys(state.accounts).find(x => { const a = state.accounts[x]; return a && (a.id === loginId || a.username === loginId || a.dbId === loginId); });
+  const acc = k ? state.accounts[k] : null;
+  if (!acc) return res.status(404).json({ ok: false, detail: "Account not found." });
+  if (sb && acc.dbId && password) {
+    const { data: row } = await sb.from("training_accounts").select("password_hash").eq("id", acc.dbId).maybeSingle();
+    if (row && row.password_hash && row.password_hash.startsWith("sha256:") && row.password_hash !== hashPass(password)) return res.status(401).json({ ok: false, detail: "Invalid password." });
+  }
+  if (sb && acc.dbId) await sb.from("training_accounts").update({ last_login_at: new Date().toISOString() }).eq("id", acc.dbId);
+  state.currentUserId = acc.id;
+  logAudit(acc.id, "LOGIN", "Logged into " + acc.role + " " + (acc.username || acc.id));
+  res.json({ ok: true, account: acc, state: buildPublicState() });
+});
+
+app.post("/api/hierarchy/mint", async (req, res) => {
+  const actor = resolveAccount(req);
+  if (!actor || String(actor.role).toUpperCase() !== "SUPER_ADMIN") return res.status(403).json({ ok: false, detail: "SUPER_ADMIN only." });
+  const amount = Number(req.body && req.body.amount);
+  const target = state.accounts[(req.body && req.body.targetId) || actor.id] || actor;
+  if (!Number.isFinite(amount) || amount <= 0) return res.status(400).json({ ok: false, detail: "Invalid mint amount." });
+  const before = Number(target.balance || 0);
+  const after = Number((before + amount).toFixed(2));
+  target.balance = after;
+  if (sb && target.dbId && !isDemoAccount(target)) {
+    await sb.from("training_accounts").update({ points_balance: after }).eq("id", target.dbId);
+    await recordLedger({ account_id: target.dbId, entry_type: "MINT", amount, balance_before: before, balance_after: after, note: "Super Admin mint" });
+  }
+  logAudit(actor.id, "MINT_POINTS", "Minted " + amount + " to " + target.id);
+  res.json({ ok: true, balance: after, state: buildPublicState() });
+});
+
+app.post("/api/hierarchy/create", async (req, res) => {
+  const actor = resolveAccount(req);
+  if (!actor || isDemoAccount(actor)) return res.status(403).json({ ok: false, detail: "Hierarchy account required." });
+  const { username, password, role, initialBalance } = req.body || {};
+  const cleanUser = String(username || "").trim();
+  const targetRole = String(role || "USER").toUpperCase();
+  const alloc = Number(initialBalance || 0);
+  if (!cleanUser) return res.status(400).json({ ok: false, detail: "Username required." });
+  if (!canCreateTier(actor.role, targetRole)) return res.status(403).json({ ok: false, detail: actor.role + " cannot create " + targetRole + "." });
+  if (!Number.isFinite(alloc) || alloc < 0) return res.status(400).json({ ok: false, detail: "Allocation cannot be negative." });
+  const isSuper = String(actor.role).toUpperCase() === "SUPER_ADMIN";
+  if (!isSuper && alloc > Number(actor.balance || 0)) return res.status(400).json({ ok: false, detail: "Insufficient parent balance." });
+  const actorBefore = Number(actor.balance || 0);
+  if (!isSuper && alloc > 0) actor.balance = Number((actorBefore - alloc).toFixed(2));
+  const acctKey = cleanUser.toLowerCase().replace(/[^a-z0-9_]/g, "_");
+  let dbId = null;
+  if (sb) {
+    const { data: createdRow, error } = await sb.from("training_accounts").insert({ account_key: acctKey, username: cleanUser, role: targetRole, parent_id: actor.dbId || null, password_hash: hashPass(password || "123456"), points_balance: alloc, status: "ACTIVE", delegated_powers: {} }).select("*").single();
+    if (error) return res.status(400).json({ ok: false, detail: error.message });
+    dbId = createdRow && createdRow.id;
+    if (!isSuper && alloc > 0 && actor.dbId) {
+      await sb.from("training_accounts").update({ points_balance: actor.balance }).eq("id", actor.dbId);
+      await recordLedger({ account_id: actor.dbId, counterparty_id: dbId || null, entry_type: "WITHDRAW", amount: -alloc, balance_before: actorBefore, balance_after: actor.balance, note: "Allocated to " + cleanUser });
+    }
+    if (dbId && alloc > 0) await recordLedger({ account_id: dbId, counterparty_id: actor.dbId || null, entry_type: "DEPOSIT", amount: alloc, balance_before: 0, balance_after: alloc, note: "From " + (actor.username || actor.id) });
+  }
+  state.accounts[acctKey] = { id: acctKey, dbId, parentId: actor.id, name: cleanUser, username: cleanUser, role: targetRole, status: "ACTIVE", delegatedPowers: {}, balance: alloc };
+  logAudit(actor.id, "HIERARCHY_CREATE", "Created " + targetRole + " " + cleanUser);
+  res.json({ ok: true, account: state.accounts[acctKey], state: buildPublicState() });
+});
+
+app.post("/api/hierarchy/transfer", async (req, res) => {
+  const actor = resolveAccount(req);
+  if (!actor || isDemoAccount(actor)) {
+    return res.status(403).json({ ok: false, detail: "Hierarchy account required." });
+  }
+  const { targetId, action, amount } = req.body || {};
+  const amt = Number(amount);
+  const mode = String(action || "DEPOSIT").toUpperCase();
+  const target = state.accounts[targetId];
+  if (!target || isDemoAccount(target)) {
+    return res.status(404).json({ ok: false, detail: "Account not found." });
+  }
+  if (!Number.isFinite(amt) || amt <= 0) {
+    return res.status(400).json({ ok: false, detail: "Invalid amount." });
+  }
+  const isSuper = String(actor.role).toUpperCase() === "SUPER_ADMIN";
+  const actorBefore = Number(actor.balance || 0);
+  const targetBefore = Number(target.balance || 0);
+  if (mode === "DEPOSIT") {
+    if (!isSuper && amt > actorBefore) {
+      return res.status(400).json({ ok: false, detail: "Exceeds available balance." });
+    }
+    if (!isSuper) actor.balance = Number((actorBefore - amt).toFixed(2));
+    target.balance = Number((targetBefore + amt).toFixed(2));
+  } else if (mode === "WITHDRAW") {
+    if (amt > targetBefore) {
+      return res.status(400).json({ ok: false, detail: "Exceeds downline balance." });
+    }
+    target.balance = Number((targetBefore - amt).toFixed(2));
+    if (!isSuper) actor.balance = Number((actorBefore + amt).toFixed(2));
+  } else {
+    return res.status(400).json({ ok: false, detail: "Invalid action." });
+  }
+  if (sb && target.dbId) {
+    const tType = mode === "DEPOSIT" ? "DEPOSIT" : "WITHDRAW";
+    const tAmt = mode === "DEPOSIT" ? amt : -amt;
+    await sb.from("training_accounts").update({ points_balance: target.balance }).eq("id", target.dbId);
+    await recordLedger({
+      account_id: target.dbId, counterparty_id: actor.dbId || null,
+      entry_type: tType, amount: tAmt,
+      balance_before: targetBefore, balance_after: target.balance,
+      note: mode + " by " + (actor.username || actor.id)
+    });
+  }
+  if (sb && !isSuper && actor.dbId) {
+    const aType = mode === "DEPOSIT" ? "WITHDRAW" : "DEPOSIT";
+    const aAmt = mode === "DEPOSIT" ? -amt : amt;
+    await sb.from("training_accounts").update({ points_balance: actor.balance }).eq("id", actor.dbId);
+    await recordLedger({
+      account_id: actor.dbId, counterparty_id: target.dbId || null,
+      entry_type: aType, amount: aAmt,
+      balance_before: actorBefore, balance_after: actor.balance,
+      note: mode + " on " + (target.username || target.id)
+    });
+  }
+  logAudit(actor.id, mode, mode + " " + amt + " on " + target.id);
+  res.json({ ok: true, balance: actor.balance, targetBalance: target.balance, state: buildPublicState() });
+});
+
+app.post("/api/hierarchy/password", async (req, res) => {
+  const actor = resolveAccount(req);
+  if (!actor || isDemoAccount(actor)) {
+    return res.status(403).json({ ok: false, detail: "Demo ID cannot change password." });
+  }
+  const { targetId, newPassword } = req.body || {};
+  const pw = String(newPassword || "");
+  if (pw.length < 4) {
+    return res.status(400).json({ ok: false, detail: "Password must be at least 4 chars." });
+  }
+  const target = (targetId && state.accounts[targetId]) || actor;
+  if (isDemoAccount(target)) {
+    return res.status(400).json({ ok: false, detail: "Cannot set password on Demo ID." });
+  }
+  const canEdit = target.id === actor.id
+    || String(actor.role).toUpperCase() === "SUPER_ADMIN"
+    || target.parentId === actor.id;
+  if (!canEdit) {
+    return res.status(403).json({ ok: false, detail: "Not permitted." });
+  }
+  if (sb && target.dbId) {
+    const { error } = await sb.from("training_accounts")
+      .update({ password_hash: hashPass(pw) })
+      .eq("id", target.dbId);
+    if (error) return res.status(400).json({ ok: false, detail: error.message });
+  }
+  logAudit(actor.id, "PASSWORD_CHANGED", "Updated password for " + target.id);
+  res.json({ ok: true, detail: "Password updated for " + (target.username || target.id) });
+});
+
+app.post("/api/hierarchy/powers", async (req, res) => {
+  const actor = resolveAccount(req);
+  if (!actor || String(actor.role).toUpperCase() !== "SUPER_ADMIN") {
+    return res.status(403).json({ ok: false, detail: "SUPER_ADMIN only." });
+  }
+  const { targetId, powers } = req.body || {};
+  const target = state.accounts[targetId];
+  if (!target || isDemoAccount(target)) {
+    return res.status(404).json({ ok: false, detail: "Account not found." });
+  }
+  const nextPowers = {};
+  for (const k of ["site_controls", "game_controls", "house_engine", "branding_postings"]) {
+    nextPowers[k] = Boolean(powers && powers[k]);
+  }
+  target.delegatedPowers = nextPowers;
+  if (sb && target.dbId) {
+    await sb.from("training_accounts").update({ delegated_powers: nextPowers }).eq("id", target.dbId);
+  }
+  logAudit(actor.id, "DELEGATED_POWERS", "Updated powers for " + target.id);
+  res.json({ ok: true, delegatedPowers: nextPowers, state: buildPublicState() });
+});
+
+app.get("/api/hierarchy/reports", async (req, res) => {
+  const actor = resolveAccount(req);
+  if (!actor || isDemoAccount(actor)) {
+    return res.json({ ok: true, ledger: [], bets: [] });
+  }
+  const target = state.accounts[String(req.query.accountId || actor.id)] || actor;
+  if (!sb || !target.dbId) {
+    return res.json({ ok: true, ledger: [], bets: (state.bets || []).filter(b => b.userId === target.id) });
+  }
+  const { data: ledger } = await sb.from("training_ledger")
+    .select("*")
+    .eq("account_id", target.dbId)
+    .order("created_at", { ascending: false })
+    .limit(30);
+  const { data: bets } = await sb.from("training_bets")
+    .select("*")
+    .eq("account_id", target.dbId)
+    .order("created_at", { ascending: false })
+    .limit(30);
+  res.json({ ok: true, account: target, ledger: ledger || [], bets: bets || [] });
+});
