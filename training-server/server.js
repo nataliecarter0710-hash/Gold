@@ -286,7 +286,7 @@ app.post("/api/session/switch", (req, res) => {
   res.json({ ok: true, state: buildPublicState() });
 });
 
-app.post("/api/bet", (req, res) => {
+app.post("/api/bet", async (req, res) => {
   if (state.globalMaintenance) {
     return res.status(403).json({ ok: false, detail: "Global maintenance is active." });
   }
@@ -348,7 +348,7 @@ app.post("/api/bet", (req, res) => {
   res.json({ ok: true, bet: betRecord, balance: actor.balance, limits, state: buildPublicState(windowOverride) });
 });
 
-app.post("/api/bet/undo", (req, res) => {
+app.post("/api/bet/undo", async (req, res) => {
   const actor = resolveAccount(req);
   const idx = state.bets.findIndex((b) => b.userId === actor.id && b.status === "PLACED");
   if (idx === -1) {
@@ -357,6 +357,7 @@ app.post("/api/bet/undo", (req, res) => {
   const [removed] = state.bets.splice(idx, 1);
   actor.balance = Number((actor.balance + Number(removed.amount)).toFixed(2));
   logAudit(actor.id, "BET_UNDO", "Refunded " + removed.amount + " PTS for " + removed.gameName);
+  await sbStore.persistBet(Object.assign({}, removed, { status: "UNDONE", stake: -Math.abs(Number(removed.amount || 0)) }), actor.balance);
   res.json({ ok: true, refunded: removed.amount, balance: actor.balance, state: buildPublicState() });
 });
 
@@ -477,6 +478,8 @@ app.post("/api/settle", async (req, res) => {
   await sbStore.persistSettle(settlements, actor ? actor.balance : balance);
   res.json({ ok: true, state: typeof buildPublicState === "function" ? buildPublicState() : { balance: actor ? actor.balance : balance, bets: state.bets || [] } });
 });
+app.post("/api/admin/mint-coins",(req,res)=>{const a=Number(req.body&&req.body.amount);if(!Number.isFinite(a)||a<=0)return res.status(400).json({detail:"Invalid amount"});res.json({ok:true,minted:a});});
+app.post("/api/admin/bet-limits",(req,res)=>res.json({ok:true,limits:req.body||{}}));
 app.get("*", (_req, res) => {
   res.sendFile(path.join(__dirname, "public", "index.html"));
 });
@@ -486,5 +489,5 @@ app.listen(PORT, "0.0.0.0", async () => {
   console.log("Goldbet9 Training Server running at http://127.0.0.1:" + PORT);
 });
 
-app.post("/api/admin/mint-coins",(req,res)=>{const a=Number(req.body&&req.body.amount);if(!Number.isFinite(a)||a<=0)return res.status(400).json({detail:"Invalid amount"});res.json({ok:true,minted:a});});
-app.post("/api/admin/bet-limits",(req,res)=>res.json({ok:true,limits:req.body||{}}));
+
+
