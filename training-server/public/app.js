@@ -39,7 +39,7 @@ if(vs[0]===vs[1]){pr=vs[0];kck=vs[2];}else if(vs[1]===vs[2]){pr=vs[1];kck=vs[0];
 if(pr)return 2e6+pr*1e4+kck;
 return 1e6+vs[0]*1e4+vs[1]*100+vs[2];
 }
-const fc=c=>'<span style="display:inline-flex;align-items:center;justify-content:center;width:30px;height:42px;border-radius:6px;background:#fef3c7;color:#14080c;font-weight:800;font-size:11px;">'+c+'</span>';
+const fc=c=>{const isRed=/[♥♦]/.test(String(c||""));return '<span style="display:inline-flex;align-items:center;justify-content:center;width:30px;height:42px;border-radius:6px;background:#fef3c7;color:'+(isRed?"#dc2626":"#14080c")+';font-weight:800;font-size:11px;">'+c+'</span>';};
 const bc=t=>'<span style="display:inline-flex;flex-direction:column;align-items:center;justify-content:center;width:30px;height:42px;border-radius:6px;background:#78350f;color:#fbbf24;border:1px solid #fbbf24;font-weight:800;font-size:9px;"><span>🂠</span><span>'+t+'</span></span>';
 const bx=t=>'<span style="display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:7px;background:#78350f;color:#fbbf24;border:1px solid #fbbf24;font-weight:800;font-size:12px;">'+t+'</span>';
 const S={gid:"teen_patti_2020",stake:1000,chips:[1000,5000,10000,50000,100000],round:101,sec:35,open:true,step:0,joker:drawOne(),jokerOpen:false,andar:[],bahar:[],cards:drawHand(9),num:17,msg:"BETS OPEN",state:{balance:5000000,bets:[]},busy:false};
