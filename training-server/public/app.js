@@ -154,7 +154,7 @@ h+='<div id="gb9St" style="color:#fbbf24"></div>';
 h+='<div class="gb9-box"><input id="gb9U" placeholder="User">';
 h+='<input id="gb9P" type="password" placeholder="Pass">';
 h+='<button class="gold" id="gb9LoginBtn">Login</button>';
-h+='<button id="gb9DemoBtn">Demo</button>';
+h+='';
 h+='<div><input id="gb9PwU" placeholder="Target (blank=self)">';
 h+='<input id="gb9PwV" type="password" placeholder="New pass">';
 h+='<button class="gold" id="gb9PwBtn">Change Pass</button></div></div>';
@@ -180,10 +180,10 @@ document.body.appendChild(pnl);
 const msg=t=>{const e=document.getElementById("gb9St");if(e)e.textContent=t;};
 const api=(u,b)=>fetch(u,b?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)}:undefined).then(r=>r.json());
 function draw(st){
-const cur=(st&&st.accounts&&st.accounts[st.currentUserId])||{id:"demo_user",username:"Demo Player",role:"DEMO",balance:(st&&st.balance)||1500};
+const cur=(st&&st.accounts&&st.accounts[st.currentUserId])||Object.values((st&&st.accounts)||{}).find(a=>a.id!=="demo_user")||{id:"hierarchy_guest",username:"Hierarchy Operator",role:"OPERATOR",balance:0};
 const isD=cur.role==="DEMO"||st.currentUserId==="demo_user";
 const isS=cur.role==="SUPER_ADMIN";
-msg((cur.username||cur.id||"Guest")+" ["+(cur.role||"DEMO")+"] | "+Number(cur.balance||0).toLocaleString("en-IN")+" PTS");
+msg((cur.username||cur.id||"Hierarchy Operator")+" ["+(cur.role||"OPERATOR")+"] | "+Number(cur.balance||0).toLocaleString("en-IN")+" PTS");
 document.getElementById("gb9Mint").style.display=isS?"block":"none";
 document.getElementById("gb9Cr").style.display=!isD&&cur.role!=="USER"?"block":"none";
 const rows=Object.values(st.accounts||{}).filter(a=>a.id!=="demo_user");
@@ -195,7 +195,6 @@ document.getElementById("gb9LoginBtn").onclick=async()=>{
 const r=await api("/api/auth/login",{username:document.getElementById("gb9U").value,password:document.getElementById("gb9P").value});
 r.ok?draw(r.state):msg(r.detail||"Login failed");
 };
-document.getElementById("gb9DemoBtn").onclick=async()=>{const r=await api("/api/auth/login",{username:"demo_user"});if(r.ok)draw(r.state);};
 document.getElementById("gb9PwBtn").onclick=async()=>{
 const r=await api("/api/hierarchy/password",{targetId:document.getElementById("gb9PwU").value.trim()||undefined,newPassword:document.getElementById("gb9PwV").value});
 msg(r.detail||(r.ok?"Password updated":"Failed"));
