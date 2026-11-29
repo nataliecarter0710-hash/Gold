@@ -136,3 +136,98 @@ if(e.target&&e.target.closest("#gbSettleBtn"))settleNow(false);
 if(!tickIv)tickIv=setInterval(()=>{if(S.open){S.sec-=1;if(S.sec<=0){S.sec=0;startDeal();}paint();}},1000);
 if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",()=>{paint();pull();});else{paint();pull();}
 })();
+
+(function(){
+if(document.getElementById("gb9HierPanel"))return;
+const st=document.createElement("style");
+st.textContent="#gb9Fab{position:fixed;right:12px;bottom:14px;z-index:9999;background:#f59e0b;color:#090b0f;border:none;border-radius:999px;padding:10px 14px;font-weight:700;font-size:12px}#gb9HierPanel{display:none;position:fixed;inset:12px;z-index:10000;background:#11141a;color:#f3f4f6;border:1px solid #2a303c;border-radius:14px;padding:14px;overflow:auto;font-size:13px}#gb9HierPanel input,#gb9HierPanel select{background:#1b2029;color:#fff;border:1px solid #343c4b;border-radius:8px;padding:6px 8px;font-size:12px;margin:2px}#gb9HierPanel button{background:#252c38;color:#fff;border:1px solid #3c4658;border-radius:8px;padding:6px 10px;font-size:12px;margin:2px}#gb9HierPanel button.gold{background:#f59e0b;color:#090b0f;font-weight:700}.gb9-box{background:#171b23;border:1px solid #262c38;border-radius:10px;padding:10px;margin-bottom:10px}.gb9-row{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px;padding:6px 0;border-bottom:1px solid #232934}";
+document.head.appendChild(st);
+const fab=document.createElement("button");
+fab.id="gb9Fab";fab.textContent="Hierarchy / ID";
+document.body.appendChild(fab);
+const pnl=document.createElement("div");
+pnl.id="gb9HierPanel";
+let h='<div style="display:flex;justify-content:space-between">';
+h+='<b style="color:#f59e0b">Hierarchy</b>';
+h+='<button id="gb9Close">Close</button></div>';
+h+='<div id="gb9St" style="color:#fbbf24"></div>';
+h+='<div class="gb9-box"><input id="gb9U" placeholder="User">';
+h+='<input id="gb9P" type="password" placeholder="Pass">';
+h+='<button class="gold" id="gb9LoginBtn">Login</button>';
+h+='<button id="gb9DemoBtn">Demo</button>';
+h+='<div><input id="gb9PwU" placeholder="Target (blank=self)">';
+h+='<input id="gb9PwV" type="password" placeholder="New pass">';
+h+='<button class="gold" id="gb9PwBtn">Change Pass</button></div></div>';
+h+='<div id="gb9Mint" class="gb9-box" style="display:none"><b>Mint</b> ';
+h+='<button class="gold" data-m="1000000">+1M</button>';
+h+='<button class="gold" data-m="2000000">+2M</button>';
+h+='<button class="gold" data-m="5000000">+5M</button>';
+h+='<button class="gold" data-m="10000000">+10M</button><br>';
+h+='<input id="gb9MCust" type="number" placeholder="Custom">';
+h+='<button id="gb9MCustBtn">Mint</button></div>';
+h+='<div id="gb9Cr" class="gb9-box" style="display:none"><b>Create</b><br>';
+h+='<input id="gb9NU" placeholder="New user">';
+h+='<input id="gb9NP" type="password" placeholder="Pass">';
+h+='<select id="gb9NR"><option value="ADMIN">ADMIN</option>';
+h+='<option value="SUPERMASTER">SUPERMASTER</option>';
+h+='<option value="MASTER">MASTER</option>';
+h+='<option value="USER" selected>USER</option></select>';
+h+='<input id="gb9NA" type="number" value="0"><button class="gold" id="gb9CrBtn">Create</button></div>';
+h+='<div class="gb9-box"><b>Accounts</b><div id="gb9List"></div></div>';
+h+='<div class="gb9-box"><b>Reports</b><pre id="gb9Rep"></pre></div>';
+pnl.innerHTML=h;
+document.body.appendChild(pnl);
+const msg=t=>{const e=document.getElementById("gb9St");if(e)e.textContent=t;};
+const api=(u,b)=>fetch(u,b?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)}:undefined).then(r=>r.json());
+function draw(st){
+const cur=(st&&st.accounts&&st.accounts[st.currentUserId])||{id:"demo_user",username:"Demo Player",role:"DEMO",balance:(st&&st.balance)||1500};
+const isD=cur.role==="DEMO"||st.currentUserId==="demo_user";
+const isS=cur.role==="SUPER_ADMIN";
+msg((cur.username||cur.id||"Guest")+" ["+(cur.role||"DEMO")+"] | "+Number(cur.balance||0).toLocaleString("en-IN")+" PTS");
+document.getElementById("gb9Mint").style.display=isS?"block":"none";
+document.getElementById("gb9Cr").style.display=!isD&&cur.role!=="USER"?"block":"none";
+const rows=Object.values(st.accounts||{}).filter(a=>a.id!=="demo_user");
+document.getElementById("gb9List").innerHTML=rows.map(a=>'<div class="gb9-row"><div><b>'+(a.username||a.id)+'</b> ('+a.role+') — '+Number(a.balance||0).toLocaleString("en-IN")+'</div><div><button data-a="dep" data-u="'+a.id+'">Deposit</button><button data-a="wit" data-u="'+a.id+'">Withdraw</button><button data-a="rep" data-u="'+a.id+'">Reports</button><button data-a="pw" data-u="'+a.id+'">Pass</button>'+(isS?'<button data-a="pwr" data-u="'+a.id+'">Powers</button>':'')+'</div></div>').join("");
+}
+fab.onclick=async()=>{pnl.style.display=pnl.style.display==="block"?"none":"block";draw(await api("/api/state"));};
+document.getElementById("gb9Close").onclick=()=>{pnl.style.display="none";};
+document.getElementById("gb9LoginBtn").onclick=async()=>{
+const r=await api("/api/auth/login",{username:document.getElementById("gb9U").value,password:document.getElementById("gb9P").value});
+r.ok?draw(r.state):msg(r.detail||"Login failed");
+};
+document.getElementById("gb9DemoBtn").onclick=async()=>{const r=await api("/api/auth/login",{username:"demo_user"});if(r.ok)draw(r.state);};
+document.getElementById("gb9PwBtn").onclick=async()=>{
+const r=await api("/api/hierarchy/password",{targetId:document.getElementById("gb9PwU").value.trim()||undefined,newPassword:document.getElementById("gb9PwV").value});
+msg(r.detail||(r.ok?"Password updated":"Failed"));
+};
+document.querySelectorAll("[data-m]").forEach(b=>b.onclick=async()=>{const r=await api("/api/hierarchy/mint",{
+amount:Number(b.dataset.m)});if(r.ok){draw(r.state);msg((r.detail||"Updated")+" | "+Number((r.state&&r.state.balance)||0).toLocaleString("en-IN")+" PTS");}else{msg(r.detail||"Action failed");}});
+document.getElementById("gb9MCustBtn").onclick=async()=>{const r=await api("/api/hierarchy/mint",{amount:Number(document.getElementById("gb9MCust").value)});if(r.ok){draw(r.state);msg((r.detail||"Updated")+" | "+Number((r.state&&r.state.balance)||0).toLocaleString("en-IN")+" PTS");}else{msg(r.detail||"Action failed");}};
+document.getElementById("gb9CrBtn").onclick=async()=>{
+const r=await api("/api/hierarchy/create",{
+username:document.getElementById("gb9NU").value,
+password:document.getElementById("gb9NP").value,
+role:document.getElementById("gb9NR").value,
+initialBalance:Number(document.getElementById("gb9NA").value||0)
+});
+if(r.ok){draw(r.state);msg((r.detail||"Updated")+" | "+Number((r.state&&r.state.balance)||0).toLocaleString("en-IN")+" PTS");}else{msg(r.detail||"Action failed");}
+};
+document.getElementById("gb9List").onclick=async e=>{
+const b=e.target.closest("button[data-a]");if(!b)return;
+const a=b.dataset.a,u=b.dataset.u;
+if(a==="dep"||a==="wit"){
+const amt=Number(prompt(a.toUpperCase()+" PTS for "+u+":","1000"));if(!amt)return;
+const r=await api("/api/hierarchy/transfer",{targetId:u,action:a==="dep"?"DEPOSIT":"WITHDRAW",amount:amt});
+if(r.ok){draw(r.state);msg((r.detail||"Updated")+" | "+Number((r.state&&r.state.balance)||0).toLocaleString("en-IN")+" PTS");}else{msg(r.detail||"Action failed");}
+}
+if(a==="rep"){
+const r=await fetch("/api/hierarchy/reports?accountId="+encodeURIComponent(u)).then(x=>x.json());const rows=r.ledger||r.reports||[];document.getElementById("gb9Rep").textContent=JSON.stringify(rows,null,2);msg(r.ok?"Loaded "+rows.length+" report entries for "+u:(r.detail||"Report load failed"));
+}else if(a==="pw"){
+const np=prompt("New password for "+u+":");if(!np)return;
+const r=await api("/api/hierarchy/password",{targetId:u,newPassword:np});msg(r.detail);
+}else if(a==="pwr"){
+const r=await api("/api/hierarchy/powers",{targetId:u,powers:{site_controls:confirm("site_controls?"),game_controls:confirm("game_controls?"),house_engine:confirm("house_engine?"),branding_postings:confirm("branding_postings?")}});
+msg(r.ok?"Powers updated":r.detail);
+};
+};
+})();
