@@ -357,7 +357,7 @@ app.post("/api/bet/undo", async (req, res) => {
   const [removed] = state.bets.splice(idx, 1);
   actor.balance = Number((actor.balance + Number(removed.amount)).toFixed(2));
   logAudit(actor.id, "BET_UNDO", "Refunded " + removed.amount + " PTS for " + removed.gameName);
-  await sbStore.persistBet(Object.assign({}, removed, { status: "UNDONE", stake: -Math.abs(Number(removed.amount || 0)) }), actor.balance);
+  await sbStore.persistBet(Object.assign({}, removed, { status: "UNDONE", stake: -Math.abs(Number(removed.amount || 0)) }), actor.balance, actor);
   res.json({ ok: true, refunded: removed.amount, balance: actor.balance, state: buildPublicState() });
 });
 
@@ -475,7 +475,7 @@ app.post("/api/settle", async (req, res) => {
       return st ? Object.assign({}, b, { status: st }) : b;
     });
   }
-  await sbStore.persistSettle(settlements, actor ? actor.balance : balance);
+  await sbStore.persistSettle(settlements, actor ? actor.balance : balance, actor);
   res.json({ ok: true, state: typeof buildPublicState === "function" ? buildPublicState() : { balance: actor ? actor.balance : balance, bets: state.bets || [] } });
 });
 app.post("/api/admin/mint-coins",(req,res)=>{const a=Number(req.body&&req.body.amount);if(!Number.isFinite(a)||a<=0)return res.status(400).json({detail:"Invalid amount"});res.json({ok:true,minted:a});});
@@ -485,6 +485,7 @@ app.get("*", (_req, res) => {
 });
 
 app.listen(PORT, "0.0.0.0", async () => {
+  if (typeof sbStore.hydrateAccounts === "function") await sbStore.hydrateAccounts(state);
   await sbStore.syncStateFromSupabase(state);
   console.log("Goldbet9 Training Server running at http://127.0.0.1:" + PORT);
 });

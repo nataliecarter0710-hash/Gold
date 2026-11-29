@@ -99,3 +99,28 @@ async function persistSettle(settlements, newBalance, actor) {
 }
 
 module.exports = { enabled: Boolean(sb), DEMO_BALANCE, isDemoAccount, syncStateFromSupabase, persistBet, persistSettle };
+
+async function hydrateAccounts(state) {
+  if (!sb || !state || !state.accounts) return;
+  try {
+    state.accounts.demo_user = Object.assign({
+      id: "demo_user", name: "Demo Guest", username: "trainer1", role: "DEMO", balance: DEMO_BALANCE
+    }, state.accounts.demo_user || {}, { balance: DEMO_BALANCE, role: "DEMO" });
+    const { data, error } = await sb.from("training_accounts").select("*").limit(50);
+    if (error) { console.error("[sbStore:hydrateAccounts]", error.message); return; }
+    if (Array.isArray(data)) {
+      for (const r of data) {
+        const key = r.account_key || r.username || r.id;
+        if (!key || key === "demo_user") continue;
+        const bal = readBalance(r);
+        state.accounts[key] = Object.assign({
+          id: key, name: r.username || key, username: r.username || key, role: "USER",
+          balance: Number.isFinite(bal) ? bal : 10000
+        }, state.accounts[key] || {}, {
+          id: key, balance: Number.isFinite(bal) ? bal : 10000
+        });
+      }
+    }
+  } catch (err) { console.error("[sbStore:hydrateAccounts]", err.message); }
+}
+module.exports.hydrateAccounts = hydrateAccounts;
