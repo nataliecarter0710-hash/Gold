@@ -230,3 +230,65 @@ msg(r.ok?"Powers updated":r.detail);
 };
 };
 })();
+
+(function(){
+let tab="CLIENTS", stFilter="ALL", qText="";
+  const shell=document.getElementById("gb9AdminShell");
+  const body=document.getElementById("gb9AdmBody");
+  function accList(){
+    const st=S.state||{};
+    const raw=Array.isArray(st.accounts)?st.accounts:Object.values(st.accounts||{});
+    return raw.filter(a=>a&&a.id!=="demo_user");
+  }
+  function renderClients(){
+    if(!body)return;
+    const rows=accList().filter(a=>{
+      const act=a.active!==false;
+      if(stFilter==="ACTIVE"&&!act)return false;
+      if(stFilter==="DEACTIVE"&&act)return false;
+      if(qText&&!String((a.username||"")+(a.id||"")+(a.role||"")).toLowerCase().includes(qText.toLowerCase()))return false;
+      return true;
+    });
+    body.innerHTML='<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center"><button type="button" data-sf="ALL" class="gb9-atab'+(stFilter==="ALL"?' on':'')+'">All</button><button type="button" data-sf="ACTIVE" class="gb9-atab'+(stFilter==="ACTIVE"?' on':'')+'">Active User</button><button type="button" data-sf="DEACTIVE" class="gb9-atab'+(stFilter==="DEACTIVE"?' on':'')+'">Deactive User</button><input id="gb9AdmSearch" class="inp" style="max-width:170px;padding:5px 8px;font-size:11px" placeholder="Search client..." value="'+qText+'"><button type="button" id="gb9AdmReset" class="gb9-atab">Reset</button></div><div style="overflow-x:auto"><table class="gb9-adm-grid"><thead><tr><th>User Name</th><th>Balance</th><th>Exp Limit</th><th>Role</th><th>Status</th><th>Actions</th></tr></thead><tbody>'+(rows.length?rows.map(a=>'<tr><td><b>'+(a.username||a.id)+'</b></td><td>'+Number(a.balance||0).toLocaleString("en-IN")+'</td><td>'+Number(a.exposureLimit||100000).toLocaleString("en-IN")+'</td><td>'+(a.role||"USER")+'</td><td>'+(a.active===false?"DEACTIVE":"ACTIVE")+'</td><td><button type="button" class="gb9-act-mini" data-act="D" data-uid="'+a.id+'">D</button><button type="button" class="gb9-act-mini" data-act="W" data-uid="'+a.id+'">W</button><button type="button" class="gb9-act-mini" data-act="L" data-uid="'+a.id+'">L</button><button type="button" class="gb9-act-mini" data-act="C" data-uid="'+a.id+'">C</button><button type="button" class="gb9-act-mini" data-act="P" data-uid="'+a.id+'">P</button><button type="button" class="gb9-act-mini" data-act="S" data-uid="'+a.id+'">S</button></td></tr>').join(""):'<tr><td colspan="6">No matching hierarchy accounts</td></tr>')+'</tbody></table></div><div id="gb9AdmActionBox" class="gb9-adm-box">Select D, W, L, C, P, or S on a client row.</div>';
+  }
+  window.gb9RenderClients=renderClients;
+  document.getElementById("gb9AdmClose").onclick=()=>shell.classList.remove("open");
+  shell.querySelector(".gb9-adm-tabs").onclick=e=>{
+    const b=e.target.closest("button[data-atab]");
+    if(!b)return;
+    tab=b.dataset.atab;
+    shell.querySelectorAll("button[data-atab]").forEach(x=>x.classList.toggle("on",x===b));
+    if(tab==="CLIENTS")renderClients();
+    else if(typeof window.gb9RenderOtherTabs==="function")window.gb9RenderOtherTabs(tab,body);
+  };
+  body.onclick=e=>{
+    const sf=e.target.closest("button[data-sf]");
+    if(sf){stFilter=sf.dataset.sf;renderClients();return;}
+    if(e.target.id==="gb9AdmReset"){stFilter="ALL";qText="";renderClients();return;}
+    const actBtn=e.target.closest("button[data-act]");
+    if(actBtn&&typeof window.gb9RunRowAction==="function")window.gb9RunRowAction(actBtn.dataset.act,actBtn.dataset.uid);
+  };
+  body.oninput=e=>{if(e.target.id==="gb9AdmSearch"){qText=e.target.value;renderClients();}};
+  const fab=document.getElementById("gb9Fab");
+  if(fab)fab.onclick=()=>{shell.classList.add("open");renderClients();};
+  if(document.getElementById("gb9AdminShell"))return;
+  const s=document.createElement("style");
+  s.textContent=`
+    #gb9AdminShell{display:none;position:fixed;inset:0;z-index:90;background:#14080c;color:#fef3c7;overflow:auto;padding:12px}
+    #gb9AdminShell.open{display:block}
+    .gb9-adm-top{display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:space-between;border-bottom:1px solid #d97706;padding-bottom:8px;margin-bottom:10px}
+    .gb9-adm-tabs{display:flex;flex-wrap:wrap;gap:6px}
+    .gb9-atab{background:#1f0d13;color:#fbbbf24;border:1px solid #78350f;border-radius:7px;padding:6px 9px;font-size:11px;font-weight:700;cursor:pointer}
+    .gb9-atab.on{background:#d97706;color:#14080c}
+    .gb9-adm-grid{width:100%;border-collapse:collapse;font-size:11px;margin-top:8px}
+    .gb9-adm-grid th,.gb9-adm-grid td{padding:6px 5px;border-bottom:1px solid rgba(254,243,199,.14);text-align:left;white-space:nowrap}
+    .gb9-adm-grid th{color:#fbbbf24}
+    .gb9-act-mini{padding:3px 6px;border-radius:5px;border:1px solid #d97706;background:#1f0d13;color:#fef3c7;font-size:10px;font-weight:700;cursor:pointer;margin-right:2px}
+    .gb9-adm-box{background:#1f0d13;border:1px solid #78350f;border-radius:8px;padding:10px;margin-top:8px;font-size:12px}
+  `;
+  document.head.appendChild(s);
+  const el=document.createElement("section");
+  el.id="gb9AdminShell";
+  el.innerHTML='<div class="gb9-adm-top"><b style="color:#fbbbf24;font-size:14px">Hierarchy & Admin Panel</b><div class="gb9-adm-tabs"><button type="button" data-atab="CLIENTS" class="gb9-atab on">List Of Clients</button><button type="button" data-atab="ADD" class="gb9-atab">Add Account</button><button type="button" data-atab="LIVE" class="gb9-atab">Live Market</button><button type="button" data-atab="REPORTS" class="gb9-atab">Reports</button><button type="button" id="gb9AdmClose" class="gb9-atab">Close</button></div></div><div id="gb9AdmBody"></div>';
+  document.body.appendChild(el);
+})();
